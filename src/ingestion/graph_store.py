@@ -46,6 +46,26 @@ def create_constraints(driver: Driver | None = None) -> None:
             driver.close()
 
 
+def filing_exists(filing_id: str, driver: Driver | None = None) -> bool:
+    """Check whether a FiscalYear node with this filing_id already exists —
+    used to reject re-ingesting the same filing before doing any of the
+    expensive chunking/table-processing/embedding work."""
+    owns_driver = driver is None
+    if driver is None:
+        driver = get_neo4j_driver()
+
+    try:
+        with driver.session(database=settings.neo4j_database) as session:
+            result = session.run(
+                "MATCH (f:FiscalYear {filing_id: $filing_id}) RETURN f LIMIT 1",
+                filing_id=filing_id,
+            )
+            return result.peek() is not None
+    finally:
+        if owns_driver:
+            driver.close()
+
+
 def _upsert_company_and_fiscal_year(tx, filing: FilingMetadata):
     tx.run(
         """

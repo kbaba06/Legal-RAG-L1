@@ -4,7 +4,7 @@ from pathlib import Path
 
 from src.graph.graph import query
 from src.ingestion.classifier import FilingRejectedError
-from src.ingestion.pipeline import ingest_pdf
+from src.ingestion.pipeline import FilingAlreadyIngestedError, ingest_pdf
 
 
 def ingest(file_path: str) -> dict:
@@ -66,6 +66,12 @@ if __name__ == "__main__":
             print(f"\n✗ Filing rejected: {e.result.reason}")
             print(f"  Confidence: {e.result.confidence:.0%}")
             print("\n  This system only accepts SEC Form 10-K annual reports.")
+            sys.exit(1)
+        except FilingAlreadyIngestedError as e:
+            print(
+                f"\n✗ Already ingested: {e.filing.company_name} ({e.filing.ticker}) "
+                f"FY{e.filing.fiscal_year}"
+            )
             sys.exit(1)
         print("\n✓ Ingestion complete:")
         for key, val in result.items():

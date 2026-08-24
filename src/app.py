@@ -4,7 +4,7 @@ import gradio as gr
 
 from src.graph.graph import query
 from src.ingestion.classifier import FilingRejectedError
-from src.ingestion.pipeline import ingest_pdf
+from src.ingestion.pipeline import FilingAlreadyIngestedError, ingest_pdf
 
 # ---------------------------------------------------------------------------
 # State
@@ -20,32 +20,38 @@ chat_history: list[dict] = []
 def handle_upload(file) -> str:
     """Handle PDF upload, classify, and ingest."""
     if file is None:
-        return "⚠️ No file uploaded."
+        return "No file uploaded."
 
     file_path = file.name if hasattr(file, "name") else str(file)
 
     if not file_path.lower().endswith(".pdf"):
-        return "⚠️ Only PDF files are supported."
+        return "Only PDF files are supported."
 
     try:
         result = ingest_pdf(file_path)
     except FilingRejectedError as e:
         return (
-            f"❌ **Filing Rejected**\n\n"
+            f"**Filing Rejected**\n\n"
             f"This file was not recognized as a 10-K annual report.\n\n"
             f"- **Confidence:** {e.result.confidence:.0%}\n"
             f"- **Reason:** {e.result.reason}"
         )
+    except FilingAlreadyIngestedError as e:
+        return (
+            f"**Already Ingested**\n\n"
+            f"{e.filing.company_name} ({e.filing.ticker}) FY{e.filing.fiscal_year} "
+            f"is already in the system."
+        )
     except FileNotFoundError:
-        return "❌ File not found. Please try uploading again."
+        return "File not found. Please try uploading again."
     except Exception as e:
-        return f"❌ Ingestion failed: {str(e)}"
+        return f"Ingestion failed: {str(e)}"
 
     filing = result["filing_metadata"]
     graph_stats = result["graph_stats"]
 
     return (
-        f"✅ **Filing Ingested Successfully**\n\n"
+        f"**Filing Ingested Successfully**\n\n"
         f"| Field | Value |\n"
         f"|-------|-------|\n"
         f"| File | {result['file_name']} |\n"
@@ -72,23 +78,20 @@ def handle_chat(message: str, history: list[list[str]]) -> str:
     try:
         result = query(message)
     except Exception as e:
-        return f"❌ Error: {str(e)}"
+        return f"Error: {str(e)}"
 
     answer = result["answer"]
 
-    # Append citations
     if result.get("citations"):
         answer += "\n\n---\n**Sources:**\n"
         for i, cite in enumerate(result["citations"], 1):
             section = cite.section_title or "N/A"
             item = f" (Item {cite.item_number})" if cite.item_number else ""
-            answer += f"\n{i}. **{cite.document_name}** — {section}{item}"
-            if cite.chunk_type == "graph_fact":
-                answer += " 🔗"
+            tag = " [graph]" if cite.chunk_type == "graph_fact" else ""
+            answer += f"\n{i}. **{cite.document_name}** — {section}{item}{tag}"
 
-    # Add grounding indicator
     if not result.get("is_grounded"):
-        answer += "\n\n⚠️ _Note: This answer may not be fully grounded in the source documents._"
+        answer += "\n\n_Note: This answer may not be fully grounded in the source documents._"
 
     return answer
 
@@ -105,7 +108,7 @@ def build_ui() -> gr.Blocks:
     ) as app:
         gr.Markdown(
             """
-            # 📊 10-K Filing RAG
+            # 10-K Filing RAG
             Upload SEC Form 10-K annual reports and ask questions about them —
             business narrative, risk factors, and financial trends/comparisons
             across companies and fiscal years.
@@ -113,8 +116,7 @@ def build_ui() -> gr.Blocks:
         )
 
         with gr.Tabs():
-            # Tab 1: Filing Upload
-            with gr.TabItem("📄 Upload Filings"):
+            with gr.TabItem("Upload Filings"):
                 gr.Markdown("Upload a 10-K PDF filing to ingest into the system.")
 
                 with gr.Row():
@@ -138,8 +140,7 @@ def build_ui() -> gr.Blocks:
                     outputs=[upload_output],
                 )
 
-            # Tab 2: Chat / Q&A
-            with gr.TabItem("💬 Ask Questions"):
+            with gr.TabItem("Ask Questions"):
                 gr.Markdown(
                     "Ask questions about your ingested 10-K filings — narrative "
                     "(business, risk factors), financial trends, or company comparisons."

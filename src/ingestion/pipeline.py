@@ -1,8 +1,14 @@
 """End-to-end ingestion pipeline for 10-K filings:
 
-Parse -> Classify -> Chunk (prose + raw tables, page-tagged, cross-linked via
-table_ids) -> Process tables (best-effort type + summary) -> Embed prose +
-table summaries -> Upsert to Qdrant -> Upsert to Neo4j.
+Parse -> Classify -> Reject if already ingested -> Chunk (prose + raw tables,
+page-tagged, cross-linked via table_ids) -> Process tables (best-effort type
++ summary) -> Embed prose + table summaries -> Upsert to Qdrant -> Upsert to
+Neo4j.
+
+The already-ingested check runs right after classification (filing_id is
+just ticker + fiscal_year, known as soon as the cover page is parsed) so a
+duplicate upload is rejected before any of the expensive chunking/
+table-processing/embedding work, not after.
 
 Tables are kept as raw text in Neo4j (Company -> FiscalYear -> Table), not
 parsed into structured line items — see chunker.py / table_processor.py
@@ -21,11 +27,30 @@ from src.ingestion.classifier import (
     to_filing_metadata,
 )
 from src.ingestion.embeddings import embed_chunks
-from src.ingestion.graph_store import create_constraints, get_neo4j_driver, upsert_filing_graph
+from src.ingestion.graph_store import (
+    create_constraints,
+    filing_exists,
+    get_neo4j_driver,
+    upsert_filing_graph,
+)
 from src.ingestion.models import ChunkType, DocumentChunk, ExtractedTable, FilingMetadata
 from src.ingestion.parser import parse_pdf, parse_pdf_bytes
 from src.ingestion.table_processor import process_tables
 from src.ingestion.vectorstore import create_collection, get_qdrant_client, upsert_chunks
+
+
+class FilingAlreadyIngestedError(Exception):
+    """Raised when a filing with this ticker + fiscal_year is already present
+    in Neo4j. Checked right after classification — before any of the
+    expensive chunking/table-processing/embedding work runs — rather than
+    silently re-doing (or silently skipping) that work."""
+
+    def __init__(self, filing: FilingMetadata):
+        self.filing = filing
+        super().__init__(
+            f"{filing.company_name} ({filing.ticker}) FY{filing.fiscal_year} "
+            "is already ingested."
+        )
 
 
 def _table_to_summary_chunk(table: ExtractedTable, filing: FilingMetadata) -> DocumentChunk:
@@ -55,39 +80,47 @@ def _run_pipeline(document, verbose: bool) -> dict:
         if verbose:
             print(msg)
 
-    log("[1/5] Classifying filing...")
-    classification = classify_filing(document.full_text)
-    log(f"       -> is_10k={classification.is_10k} (confidence: {classification.confidence:.0%})")
-    if not classification.is_10k:
-        raise FilingRejectedError(classification)
-    filing = to_filing_metadata(classification)
-    log(f"       accepted: {filing.company_name} ({filing.ticker}) FY{filing.fiscal_year}")
-
-    log("[2/5] Chunking by page/Item structure...")
-    prose_chunks, tables = chunk_document(document, filing)
-    log(f"       -> {len(prose_chunks)} prose chunks, {len(tables)} tables (post-stitch)")
-
-    log("[3/5] Processing tables (best-effort type + summary)...")
-    tables = process_tables(tables)
-    log(f"       -> {len(tables)} tables labeled")
-
-    log("[4/5] Embedding prose + table-summary chunks (Jina dense + BM25 sparse)...")
-    table_summary_chunks = [_table_to_summary_chunk(t, filing) for t in tables]
-    all_chunks = prose_chunks + table_summary_chunks
-    embedded = embed_chunks(all_chunks)
-    log(f"       -> {len(embedded)} vectors computed")
-
-    qdrant_client = get_qdrant_client()
-    create_collection(qdrant_client)
-    points_upserted = upsert_chunks(embedded, qdrant_client)
-    log(f"       -> {points_upserted} points stored in Qdrant")
-
-    log("[5/5] Upserting graph to Neo4j...")
     neo4j_driver = get_neo4j_driver()
-    create_constraints(neo4j_driver)
-    graph_stats = upsert_filing_graph(filing, tables, neo4j_driver)
-    neo4j_driver.close()
-    log(f"       -> {graph_stats['tables_upserted']} tables linked in graph")
+    try:
+        log("[1/5] Classifying filing...")
+        classification = classify_filing(document.full_text)
+        log(
+            f"       -> is_10k={classification.is_10k} "
+            f"(confidence: {classification.confidence:.0%})"
+        )
+        if not classification.is_10k:
+            raise FilingRejectedError(classification)
+        filing = to_filing_metadata(classification)
+        log(f"       accepted: {filing.company_name} ({filing.ticker}) FY{filing.fiscal_year}")
+
+        if filing_exists(filing.filing_id, neo4j_driver):
+            raise FilingAlreadyIngestedError(filing)
+
+        log("[2/5] Chunking by page/Item structure...")
+        prose_chunks, tables = chunk_document(document, filing)
+        log(f"       -> {len(prose_chunks)} prose chunks, {len(tables)} tables (post-stitch)")
+
+        log("[3/5] Processing tables (best-effort type + summary)...")
+        tables = process_tables(tables)
+        log(f"       -> {len(tables)} tables labeled")
+
+        log("[4/5] Embedding prose + table-summary chunks (Jina dense + BM25 sparse)...")
+        table_summary_chunks = [_table_to_summary_chunk(t, filing) for t in tables]
+        all_chunks = prose_chunks + table_summary_chunks
+        embedded = embed_chunks(all_chunks)
+        log(f"       -> {len(embedded)} vectors computed")
+
+        qdrant_client = get_qdrant_client()
+        create_collection(qdrant_client)
+        points_upserted = upsert_chunks(embedded, qdrant_client)
+        log(f"       -> {points_upserted} points stored in Qdrant")
+
+        log("[5/5] Upserting graph to Neo4j...")
+        create_constraints(neo4j_driver)
+        graph_stats = upsert_filing_graph(filing, tables, neo4j_driver)
+        log(f"       -> {graph_stats['tables_upserted']} tables linked in graph")
+    finally:
+        neo4j_driver.close()
 
     return {
         "file_name": document.file_name,
